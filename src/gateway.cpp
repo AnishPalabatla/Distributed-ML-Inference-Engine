@@ -1,0 +1,317 @@
+#include "consistent_hash.h"
+#include "circuit_breaker.h"
+#include <iostream>
+#include <memory>
+#include <map>
+#include <vector>
+#include <mutex>
+#include <condition_variable>
+#include <optional>
+#include <utility>
+#include <cstdint>
+#include <cstring>
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+using json = nlohmann::json;
+
+// HTTP server worker threads for the gateway. Handlers are I/O-bound (they block
+// on a synchronous Post to a worker), so the gateway needs many more threads than
+// the CPU-count-based default to keep all workers busy concurrently.
+static constexpr size_t kServerThreads = 256;
+
+// A thread-safe pool of httplib::Client connections for a single worker.
+// httplib::Client is not safe for concurrent use, so each in-flight request
+// borrows its own client from the pool and returns it when done.
+class ClientPool {
+public:
+    ClientPool(std::string host, int port, size_t size)
+        : host_(std::move(host)), port_(port) {
+        for (size_t i = 0; i < size; ++i) {
+            available_.push_back(makeClient());
+        }
+    }
+
+    // RAII handle: forwards to the borrowed client and returns it to the pool
+    // on destruction.
+    class Handle {
+    public:
+        Handle(ClientPool* pool, std::unique_ptr<httplib::Client> client)
+            : pool_(pool), client_(std::move(client)) {}
+        Handle(Handle&& other) noexcept
+            : pool_(other.pool_), client_(std::move(other.client_)) {
+            other.pool_ = nullptr;
+        }
+        Handle(const Handle&) = delete;
+        Handle& operator=(const Handle&) = delete;
+        ~Handle() {
+            if (pool_ && client_) pool_->release(std::move(client_));
+        }
+        httplib::Client* operator->() { return client_.get(); }
+
+    private:
+        ClientPool* pool_;
+        std::unique_ptr<httplib::Client> client_;
+    };
+
+    Handle acquire() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [this] { return !available_.empty(); });
+        auto client = std::move(available_.back());
+        available_.pop_back();
+        return Handle(this, std::move(client));
+    }
+
+private:
+    std::unique_ptr<httplib::Client> makeClient() {
+        auto client = std::make_unique<httplib::Client>(host_, port_);
+        client->set_connection_timeout(5, 0);  // 5 seconds
+        client->set_read_timeout(5, 0);
+        client->set_keep_alive(true);
+        return client;
+    }
+
+    void release(std::unique_ptr<httplib::Client> client) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            available_.push_back(std::move(client));
+        }
+        cv_.notify_one();
+    }
+
+    std::string host_;
+    int port_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<std::unique_ptr<httplib::Client>> available_;
+};
+
+class Gateway {
+public:
+    explicit Gateway(const std::vector<std::string>& workers) {
+        // Initialize consistent hash
+        for (const auto& worker : workers) {
+            hash_ring_.addNode(worker);
+            
+            // Create circuit breaker for each worker
+            circuit_breakers_[worker] = std::make_unique<CircuitBreaker>(
+                5,   // failure_threshold
+                2,   // success_threshold
+                std::chrono::seconds(30)
+            );
+            
+            // Create a pool of HTTP clients for each worker. httplib::Client
+            // is not thread-safe, so concurrent gateway requests each borrow
+            // their own connection from the pool.
+            auto url_parts = parseUrl(worker);
+            std::cout << "Parsed URL: " << worker << " -> host=" << url_parts.first
+                      << " port=" << url_parts.second << std::endl;
+
+            clients_[worker] = std::make_unique<ClientPool>(
+                url_parts.first, url_parts.second, kClientPoolSize
+            );
+
+            std::cout << "Connected to worker: " << worker << std::endl;
+        }
+    }
+    
+    json routeRequest(const json& request) {
+        // Route by a hash of the input data (not request_id) so that identical
+        // inputs always map to the same worker, maximizing cache hits and
+        // avoiding redundant copies of the same result across workers.
+        std::string routing_key = computeRoutingKey(request);
+        std::string target_node = hash_ring_.getNode(routing_key);
+        if (target_node.empty()) {
+            throw std::runtime_error("No workers available");
+        }
+        // primary node with circuit breaker
+        auto result = tryNode(target_node, request);
+        if (result.has_value()) {
+            return *result;
+        }
+        // primary failed
+        auto all_nodes = hash_ring_.getAllNodes();
+        for (const auto& node : all_nodes) {
+            if (node != target_node) {
+                auto retry_result = tryNode(node, request);
+                if (retry_result.has_value()) {
+                    return *retry_result;
+                }
+            }
+        }
+        throw std::runtime_error("All workers failed or circuit breakers open");
+    }
+    
+    json getStats() {
+        json stats;
+        stats["total_workers"] = hash_ring_.getAllNodes().size();
+        
+        json circuit_states = json::array();
+        for (const auto& [node, breaker] : circuit_breakers_) {
+            json state;
+            state["node"] = node;
+            state["state"] = breaker->getStateString();
+            state["failures"] = breaker->getFailureCount();
+            state["successes"] = breaker->getSuccessCount();
+            circuit_states.push_back(state);
+        }
+        stats["circuit_breakers"] = circuit_states;
+        
+        return stats;
+    }
+    
+private:
+    // Derive a stable ring key from the request's input data. Identical inputs
+    // produce identical keys, so consistent hashing sends them to the same
+    // worker. Falls back to request_id if input_data is absent.
+    static std::string computeRoutingKey(const json& request) {
+        auto it = request.find("input_data");
+        if (it == request.end() || !it->is_array()) {
+            return request.value("request_id", std::string{});
+        }
+        // FNV-1a over the raw float bits of each element. We narrow to float to
+        // match how the worker stores its cache key (std::vector<float>), so the
+        // routing and caching views of "the same input" stay consistent.
+        uint64_t h = 1469598103934665603ull;  // FNV-1a 64-bit offset basis
+        for (const auto& elem : *it) {
+            float f = elem.get<float>();
+            uint32_t bits;
+            std::memcpy(&bits, &f, sizeof(bits));
+            h ^= bits;
+            h *= 1099511628211ull;  // FNV-1a 64-bit prime
+        }
+        return std::to_string(h);
+    }
+
+    std::optional<json> tryNode(const std::string& node, const json& request) {
+        auto breaker_it = circuit_breakers_.find(node);
+        if (breaker_it == circuit_breakers_.end()) {
+            return std::nullopt;
+        }
+        auto& breaker = breaker_it->second;
+        if (!breaker->allowRequest()) {
+            std::cout << "Circuit breaker OPEN for " << node << ", skipping" << std::endl;
+            return std::nullopt;
+        }
+        auto client_it = clients_.find(node);
+        if (client_it == clients_.end()) {
+            breaker->recordFailure();
+            return std::nullopt;
+        }
+        
+        try {
+            std::cout << "Sending request to " << node << std::endl;
+
+            auto client = client_it->second->acquire();
+            auto result = client->Post(
+                "/infer",
+                request.dump(),
+                "application/json"
+            );
+            if (result && result->status == 200) {
+                std::cout << "Success from " << node << std::endl;
+                breaker->recordSuccess();
+                return json::parse(result->body);
+            } else {
+                if (result) {
+                    std::cerr << "Request to " << node << " failed with status: " 
+                              << result->status << std::endl;
+                    if (!result->body.empty()) {
+                        std::cerr << "Response body: " << result->body << std::endl;
+                    }
+                } else {
+                    std::cerr << "Request to " << node << " failed: no response" << std::endl;
+                    auto err = result.error();
+                    std::cerr << "Error: " << httplib::to_string(err) << std::endl;
+                }
+                breaker->recordFailure();
+                return std::nullopt;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "Request to " << node << " failed: " << e.what() << std::endl;
+            breaker->recordFailure();
+            return std::nullopt;
+        }
+    }
+    
+    std::pair<std::string, int> parseUrl(const std::string& url) {
+        std::string cleaned_url = url;
+        size_t proto_pos = cleaned_url.find("://");
+        if (proto_pos != std::string::npos) {
+            cleaned_url = cleaned_url.substr(proto_pos + 3);
+        }
+        size_t colon_pos = cleaned_url.find_last_of(':');
+        
+        if (colon_pos == std::string::npos) {
+            return {cleaned_url, 8080};
+        }
+        std::string host = cleaned_url.substr(0, colon_pos);
+        std::string port_str = cleaned_url.substr(colon_pos + 1);
+        size_t slash_pos = port_str.find('/');
+        if (slash_pos != std::string::npos) {
+            port_str = port_str.substr(0, slash_pos);
+        }
+        int port = 8080;  // default
+        try {
+            port = std::stoi(port_str);
+        } catch (...) {
+            std::cerr << "Warning: Invalid port '" << port_str << "', using 8080" << std::endl;
+        }
+        return {host, port};
+    }
+    
+    // Number of concurrent connections kept open per worker.
+    static constexpr size_t kClientPoolSize = 32;
+
+    ConsistentHash hash_ring_;
+    std::map<std::string, std::unique_ptr<CircuitBreaker>> circuit_breakers_;
+    std::map<std::string, std::unique_ptr<ClientPool>> clients_;
+};
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        std::cerr << "Usage: " << argv[0] << " <worker1:port> [worker2:port] ..." << std::endl;
+        std::cerr << "Example: " << argv[0] << " localhost:8001 localhost:8002 localhost:8003" << std::endl;
+        return 1;
+    }
+    
+    std::vector<std::string> workers;
+    for (int i = 1; i < argc; ++i) {
+        workers.push_back(argv[i]);
+    }
+    
+    Gateway gateway(workers);
+    httplib::Server server;
+    // Each gateway handler blocks on a synchronous Post to a worker, so with the
+    // default thread pool (hardware_concurrency-1, ~15) the gateway can only keep
+    // ~15 requests in flight across the whole cluster -- starving the workers'
+    // batchers and collapsing under load once inbound concurrency exceeds the
+    // pool. Raise it well above per-worker connection pools so the gateway can
+    // saturate all workers concurrently.
+    server.new_task_queue = [] { return new httplib::ThreadPool(kServerThreads); };
+    // inference endpoint
+    server.Post("/infer", [&gateway](const httplib::Request& req, httplib::Response& res) {
+        try {
+            auto request = json::parse(req.body);
+            auto response = gateway.routeRequest(request);
+            
+            res.set_content(response.dump(), "application/json");
+        } catch (const std::exception& e) {
+            json error;
+            error["error"] = e.what();
+            res.status = 500;
+            res.set_content(error.dump(), "application/json");
+        }
+    });
+    // stats endpoint
+    server.Get("/stats", [&gateway](const httplib::Request&, httplib::Response& res) {
+        auto stats = gateway.getStats();
+        res.set_content(stats.dump(), "application/json");
+    });
+    std::cout << "Gateway listening on port 8000" << std::endl;
+    std::cout << "Workers: " << workers.size() << std::endl;
+    std::cout << "Circuit breakers enabled" << std::endl;
+    std::cout << "Ready!" << std::endl;
+    server.listen("0.0.0.0", 8000);
+    return 0;
+}
